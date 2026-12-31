@@ -56,7 +56,20 @@ Here's all the options you can configure:
 | `--backup-dir` | Path to an empty backup directory (required)<br>Otherwise, existing files may be removed from that directory. |
 | `--remote-branch` | Remote name (default: `origin`) |
 | `--force-include` | Always include a git ignored file or directory like `.git`.<br>Specify it multiple times to include multiple items. |
+| `--no-trash` | Permanently delete the removed backups instead of moving them to the system trash |
 | `--dry-run` | Preview changes without modifying the backup directory |
+
+Good to know:
+
+- Only the Git projects directly inside the projects directory are backed up.
+- The backup mirrors your projects. Once a file is pushed or deleted, or its project is removed, its backup is removed on the next run.
+- Removed backups are moved to the system trash (Recycle Bin), unless the project still has an identical copy of the file, such as after a push. Git's own files are only moved there if the whole repository is gone. How long items stay in the trash depends on your system settings.
+- Some disks, such as network drives, have no trash. Removed backups are then kept with a warning, unless you use `--no-trash`.
+- When a file changes, its backup is overwritten; older versions aren't kept.
+- The parent of the backup directory must exist, so that a disconnected disk is noticed.
+- Nothing is removed if no Git project is found, or from the backup of a project that can't be read.
+- Committed files of a project without a remote, other branches, and stashes are only backed up with `--force-include ".git"`.
+- The exit code is non-zero if anything couldn't be backed up. The rest is still backed up.
 
 ### Test drive the command
 
@@ -99,7 +112,7 @@ Run `crontab -e` and add the following line:
 <plist version="1.0">
 <dict>
   <key>Label</key>
-  <string>Git Local Backup</string>
+  <string>git-local-backup</string>
   <key>ProgramArguments</key>
   <array>
     <string>/path/to/git-local-backup</string>
@@ -153,7 +166,7 @@ Run `crontab -e` and add the following line:
     </Principal>
   </Principals>
   <Settings>
-    <MultipleInstancesPolicy>StopExisting</MultipleInstancesPolicy>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
     <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
     <StopIfGoingOnBatteries>true</StopIfGoingOnBatteries>
     <AllowHardTerminate>true</AllowHardTerminate>

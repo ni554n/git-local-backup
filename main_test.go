@@ -13,6 +13,7 @@ import (
 )
 
 func TestGitFilesToBackupIncludesLocalChangesOnly(t *testing.T) {
+	t.Parallel()
 	rootDir := t.TempDir()
 	remoteDir := filepath.Join(rootDir, "remote.git")
 	projectDir := filepath.Join(rootDir, "project")
@@ -59,6 +60,7 @@ func TestGitFilesToBackupIncludesLocalChangesOnly(t *testing.T) {
 }
 
 func TestGitFilesToBackupStillIncludesWorkingChangesWithoutRemote(t *testing.T) {
+	t.Parallel()
 	projectDir := filepath.Join(t.TempDir(), "project")
 
 	git(t, "", "init", "-b", "main", projectDir)
@@ -86,6 +88,7 @@ func TestGitFilesToBackupStillIncludesWorkingChangesWithoutRemote(t *testing.T) 
 }
 
 func TestGitFilesToBackupIncludesUnpushedCommitsOfBranchWithoutUpstream(t *testing.T) {
+	t.Parallel()
 	rootDir := t.TempDir()
 	remoteDir := filepath.Join(rootDir, "remote.git")
 	projectDir := filepath.Join(rootDir, "project")
@@ -119,6 +122,7 @@ func TestGitFilesToBackupIncludesUnpushedCommitsOfBranchWithoutUpstream(t *testi
 }
 
 func TestGitFilesToBackupHandlesSpecialFileNames(t *testing.T) {
+	t.Parallel()
 	projectDir := filepath.Join(t.TempDir(), "project")
 
 	git(t, "", "init", "-b", "main", projectDir)
@@ -158,6 +162,7 @@ func TestGitFilesToBackupHandlesSpecialFileNames(t *testing.T) {
 }
 
 func TestGitFilesToBackupWorksWithoutCommits(t *testing.T) {
+	t.Parallel()
 	projectDir := filepath.Join(t.TempDir(), "project")
 
 	git(t, "", "init", "-b", "main", projectDir)
@@ -172,6 +177,7 @@ func TestGitFilesToBackupWorksWithoutCommits(t *testing.T) {
 }
 
 func TestRunSynchronizesBackupDirectory(t *testing.T) {
+	t.Parallel()
 	rootDir := t.TempDir()
 	projectsDir := filepath.Join(rootDir, "projects")
 	backupDir := filepath.Join(rootDir, "backup", "not-yet-created")
@@ -250,9 +256,9 @@ func TestRunSynchronizesBackupDirectory(t *testing.T) {
 		t.Fatalf("dry run failed: %v\n%s", err, output)
 	}
 	expectedOutput := []string{
-		"- " + filepath.Join("broken", "keep.txt"),
-		"- " + filepath.Join("project", "read-only.txt"),
-		"- " + filepath.Join("project", "stale", "old.txt"),
+		"- " + filepath.Join("broken", "keep.txt") + " (to trash)",
+		"- " + filepath.Join("project", "read-only.txt") + " (to trash)",
+		"- " + filepath.Join("project", "stale", "old.txt") + " (to trash)",
 		"+ " + filepath.Join("project", "tracked.txt"),
 	}
 	if got := outputLines(output); !reflect.DeepEqual(got, expectedOutput) {
@@ -285,6 +291,7 @@ func TestRunSynchronizesBackupDirectory(t *testing.T) {
 }
 
 func TestCopyFileReplacesReadOnlyBackup(t *testing.T) {
+	t.Parallel()
 	rootDir := t.TempDir()
 	srcPath := filepath.Join(rootDir, "src.txt")
 	dstPath := filepath.Join(rootDir, "backup", "dst.txt")
@@ -328,6 +335,18 @@ func runForTest(cfg config) (string, error) {
 	var stdout, stderr bytes.Buffer
 	cfg.stdout = &stdout
 	cfg.stderr = &stderr
+	if cfg.moveToTrash == nil {
+		cfg.moveToTrash = func(path string) error {
+			trashDir := filepath.Join(filepath.Dir(cfg.projectsPath), "test-trash")
+			if err := os.MkdirAll(trashDir, 0755); err != nil {
+				return err
+			}
+			return os.Rename(path, filepath.Join(trashDir, filepath.Base(path)))
+		}
+	}
+	if cfg.lockDir == "" {
+		cfg.lockDir = filepath.Join(filepath.Dir(cfg.projectsPath), "test-locks")
+	}
 
 	err := run(cfg)
 
@@ -367,6 +386,7 @@ func assertMissing(t *testing.T, dir, name string) {
 }
 
 func TestNormalizeForceIncludeRejectsEscapes(t *testing.T) {
+	t.Parallel()
 	rejectedPaths := []string{
 		"",
 		".",
@@ -399,6 +419,7 @@ func TestNormalizeForceIncludeRejectsEscapes(t *testing.T) {
 }
 
 func TestValidateConfiguredPathsRejectsOverlappingDirectories(t *testing.T) {
+	t.Parallel()
 	rootDir := t.TempDir()
 	projectsDir := filepath.Join(rootDir, "projects")
 	backupDir := filepath.Join(rootDir, "backup")
