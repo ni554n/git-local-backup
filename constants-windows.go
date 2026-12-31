@@ -3,10 +3,14 @@
 package main
 
 import (
+	"errors"
 	"syscall"
 )
 
-const (
-	ERROR_ACCESS_DENIED = syscall.ERROR_ACCESS_DENIED
-	ERROR_DIR_NOT_EMPTY = syscall.ERROR_DIR_NOT_EMPTY
-)
+func isAccessDenied(err error) bool {
+	return errors.Is(err, syscall.ERROR_ACCESS_DENIED)
+}
+
+func isDirNotEmpty(err error) bool {
+	return errors.Is(err, syscall.ERROR_DIR_NOT_EMPTY)
+}

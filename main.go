@@ -12,8 +12,9 @@ import (
 	"path/filepath"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
-	"syscall"
+	"sync"
 )
 
 const VERSION = "1.1"
@@ -79,8 +80,6 @@ Flags:
 //#endregion Define CLI flags
 
 func main() {
-	//#region Parse flags
-
 	flag.Parse()
 
 	if *projectsPath == "" || *backupPath == "" {
@@ -88,207 +87,397 @@ func main() {
 		os.Exit(2)
 	}
 
-	expandedProjectsPath, err := expandHome(*projectsPath)
-	panicIf(err)
-	*projectsPath = expandedProjectsPath
+	cfg := config{
+		remoteName:    *remoteBranch,
+		forceIncludes: forceIncludedRelPaths,
+		dryRun:        *dryRun,
+		stdout:        os.Stdout,
+		stderr:        os.Stderr,
+	}
 
-	expandedBackupPath, err := expandHome(*backupPath)
-	panicIf(err)
-	*backupPath = expandedBackupPath
+	var err error
+	if cfg.projectsPath, err = expandHome(*projectsPath); err != nil {
+		fatal(err)
+	}
+	if cfg.backupPath, err = expandHome(*backupPath); err != nil {
+		fatal(err)
+	}
 
-	err = validateConfiguredPaths(*projectsPath, *backupPath)
-	panicIf(err)
+	if err := validateConfiguredPaths(cfg.projectsPath, cfg.backupPath); err != nil {
+		fatal(err)
+	}
 
-	//#endregion Parse flags
+	if _, err := exec.LookPath("git"); err != nil {
+		fatal(err)
+	}
 
-	// Check if git is installed
-	_, err = exec.LookPath("git")
-	panicIf(err)
+	if err := run(cfg); err != nil {
+		fatal(err)
+	}
+}
 
-	//#region Read the full backup directory
+func fatal(err error) {
+	fmt.Fprintln(os.Stderr, "Error:", err)
+	os.Exit(1)
+}
 
-	backedUpDirRelPaths := []string{}
+type config struct {
+	projectsPath  string
+	backupPath    string
+	remoteName    string
+	forceIncludes []string
+	dryRun        bool
+	stdout        io.Writer
+	stderr        io.Writer
+}
 
-	backedUpFileRelPaths := make(StringSet)
+// projectScan is the result of scanning a single project directory.
+type projectScan struct {
+	name string
+	// Project-relative paths of the files that should be in the backup.
+	files []string
+	// Project-relative paths whose existing backups must be kept untouched,
+	// because they couldn't be read this time. "." protects the whole project.
+	keep     []string
+	warnings []string
+	err      error
+}
 
-	err = filepath.WalkDir(*backupPath, func(path string, entry fs.DirEntry, err error) error {
+// run synchronizes the backup directory with the backup-worthy files of every
+// git project. It returns an error if any operation failed; failures are
+// reported as they happen and don't stop the rest of the backup.
+func run(cfg config) error {
+	failures := 0
+	reportError := func(err error) {
+		failures++
+		fmt.Fprintln(cfg.stderr, "Error:", err)
+	}
+
+	backedUpDirRelPaths, backedUpFiles, err := readBackupDir(cfg.backupPath)
+	if err != nil {
+		return err
+	}
+
+	scans, err := scanProjects(cfg.projectsPath, cfg.remoteName, cfg.forceIncludes)
+	if err != nil {
+		return err
+	}
+
+	// Backup-relative paths of the source files that will be in the backup.
+	wantedFiles := make(map[string]fs.FileInfo)
+	// Backup-relative paths that must not be deleted from the backup.
+	keptPaths := make(StringSet)
+
+	for _, scan := range scans {
+		for _, warning := range scan.warnings {
+			fmt.Fprintf(cfg.stderr, "Warning: %s: %s\n", scan.name, warning)
+		}
+
+		if scan.err != nil {
+			reportError(fmt.Errorf("%s: %w (its existing backup is kept as is)", scan.name, scan.err))
+		}
+
+		for _, keepPath := range scan.keep {
+			keptPaths[filepath.Join(scan.name, keepPath)] = struct{}{}
+		}
+
+		for _, file := range scan.files {
+			relPath := filepath.Join(scan.name, file)
+
+			info, err := os.Stat(filepath.Join(cfg.projectsPath, relPath))
+			if err != nil {
+				// Deleted files can appear in the git change list; their backups are removed.
+				if !errors.Is(err, fs.ErrNotExist) {
+					reportError(err)
+					keptPaths[relPath] = struct{}{}
+				}
+				continue
+			}
+
+			// Skip directories such as submodules or nested repositories, sockets, etc.
+			if !info.Mode().IsRegular() {
+				continue
+			}
+
+			wantedFiles[relPath] = info
+		}
+	}
+
+	if cfg.dryRun {
+		fmt.Fprintln(cfg.stdout, "Simulating changes to backup directory:")
+		fmt.Fprintln(cfg.stdout)
+	}
+
+	//#region Remove files from the backup that are no longer needed
+
+	// Deleting before copying lets a path switch between being a file and a directory.
+	staleFiles := []string{}
+	for relPath := range backedUpFiles {
+		if _, ok := wantedFiles[relPath]; ok || isKept(relPath, keptPaths) {
+			continue
+		}
+
+		staleFiles = append(staleFiles, relPath)
+	}
+	sort.Strings(staleFiles)
+
+	for _, relPath := range staleFiles {
+		if cfg.dryRun {
+			fmt.Fprintln(cfg.stdout, "-", relPath)
+		} else if err := removeFile(filepath.Join(cfg.backupPath, relPath)); err != nil {
+			reportError(err)
+		}
+	}
+
+	//#endregion Remove files from the backup that are no longer needed
+
+	//#region Cleanup empty dirs
+
+	if !cfg.dryRun {
+		// Dirs that will still hold files don't need a removal attempt.
+		occupiedDirs := make(StringSet)
+		markAncestors := func(relPath string) {
+			for dir := filepath.Dir(relPath); dir != "." && dir != string(filepath.Separator); dir = filepath.Dir(dir) {
+				if _, ok := occupiedDirs[dir]; ok {
+					return
+				}
+				occupiedDirs[dir] = struct{}{}
+			}
+		}
+		for relPath := range wantedFiles {
+			markAncestors(relPath)
+		}
+		for relPath := range keptPaths {
+			occupiedDirs[relPath] = struct{}{}
+			markAncestors(relPath)
+		}
+
+		// WalkDir visits parents before children, so reverse order removes children first.
+		for i := len(backedUpDirRelPaths) - 1; i >= 0; i-- {
+			relPath := backedUpDirRelPaths[i]
+			if _, ok := occupiedDirs[relPath]; ok || isKept(relPath, keptPaths) {
+				continue
+			}
+
+			if err := removeEmptyDir(filepath.Join(cfg.backupPath, relPath)); err != nil {
+				reportError(err)
+			}
+		}
+	}
+
+	//#endregion Cleanup empty dirs
+
+	//#region Copy new and changed files
+
+	wantedRelPaths := make([]string, 0, len(wantedFiles))
+	for relPath := range wantedFiles {
+		wantedRelPaths = append(wantedRelPaths, relPath)
+	}
+	sort.Strings(wantedRelPaths)
+
+	for _, relPath := range wantedRelPaths {
+		srcPath := filepath.Join(cfg.projectsPath, relPath)
+		dstPath := filepath.Join(cfg.backupPath, relPath)
+		srcInfo := wantedFiles[relPath]
+
+		if dstInfo, ok := backedUpFiles[relPath]; ok && isUpToDate(srcPath, srcInfo, dstPath, dstInfo, !cfg.dryRun) {
+			continue
+		}
+
+		if cfg.dryRun {
+			fmt.Fprintln(cfg.stdout, "+", relPath)
+		} else if err := copyFile(srcPath, dstPath); err != nil {
+			reportError(err)
+		}
+	}
+
+	//#endregion Copy new and changed files
+
+	if failures > 0 {
+		return fmt.Errorf("%d error(s) occurred during the backup", failures)
+	}
+
+	return nil
+}
+
+// readBackupDir lists every directory and file in the backup directory, relative to it.
+// A missing backup directory is treated as empty.
+func readBackupDir(backupPath string) ([]string, map[string]fs.FileInfo, error) {
+	dirRelPaths := []string{}
+	files := make(map[string]fs.FileInfo)
+
+	err := filepath.WalkDir(backupPath, func(path string, entry fs.DirEntry, err error) error {
 		if err != nil {
+			if path == backupPath && errors.Is(err, fs.ErrNotExist) {
+				return filepath.SkipAll
+			}
 			return err
 		}
 
-		entryRelPath, err := filepath.Rel(*backupPath, path)
+		if path == backupPath {
+			if !entry.IsDir() {
+				return fmt.Errorf("backup path is not a directory: %s", backupPath)
+			}
+			return nil
+		}
+
+		relPath, err := filepath.Rel(backupPath, path)
 		if err != nil {
 			return err
 		}
 
 		if entry.IsDir() {
-			backedUpDirRelPaths = append(backedUpDirRelPaths, entryRelPath)
-		} else {
-			backedUpFileRelPaths[entryRelPath] = struct{}{}
+			dirRelPaths = append(dirRelPaths, relPath)
+			return nil
 		}
+
+		info, err := entry.Info()
+		if err != nil {
+			if errors.Is(err, fs.ErrNotExist) {
+				return nil
+			}
+			return err
+		}
+		files[relPath] = info
 
 		return nil
 	})
-	panicIf(err)
 
-	//#endregion Read the full backup directory
+	return dirRelPaths, files, err
+}
 
-	//#region Visit each project directory and make a list of files to backup
+// scanProjects finds the files to back up in every git project directly inside projectsPath.
+// Projects are scanned concurrently; the results keep the directory order.
+func scanProjects(projectsPath, remoteName string, forceIncludes []string) ([]projectScan, error) {
+	entries, err := os.ReadDir(projectsPath)
+	if err != nil {
+		return nil, err
+	}
 
-	projectDirEntries, err := os.ReadDir(*projectsPath)
-	panicIf(err)
-
-	projectFiles := []string{}
-
-	for _, projectDir := range projectDirEntries {
-		if !projectDir.IsDir() {
-			continue
-		}
-
-		projectDirPath := filepath.Join(*projectsPath, projectDir.Name())
-
-		// Skip over non-git projects
-		if _, err := os.Stat(filepath.Join(projectDirPath, ".git")); os.IsNotExist(err) {
-			continue
-		}
-
-		includedFiles, err := gitFilesToBackup(projectDirPath, *remoteBranch)
-		panicIf(err)
-
-		for _, forceIncludedRelPath := range forceIncludedRelPaths {
-			forceIncludedPath := filepath.Join(projectDirPath, forceIncludedRelPath)
-
-			info, err := os.Stat(forceIncludedPath)
-			if os.IsNotExist(err) {
-				continue
-			}
-			panicIf(err)
-
-			if info.IsDir() {
-				err := filepath.WalkDir(forceIncludedPath, func(path string, entry fs.DirEntry, err error) error {
-					if err != nil {
-						return err
-					}
-
-					if !entry.IsDir() {
-						entryRelPath, err := filepath.Rel(projectDirPath, path)
-						panicIf(err)
-						includedFiles = append(includedFiles, entryRelPath)
-					}
-
-					return nil
-				})
-				panicIf(err)
-			} else {
-				includedFiles = append(includedFiles, forceIncludedRelPath)
-			}
-		}
-
-		// Add current project dir to the each element in the includedFiles
-		for _, includedFile := range includedFiles {
-			if strings.TrimSpace(includedFile) == "" {
-				continue
-			}
-
-			projectFiles = append(projectFiles, filepath.Join(projectDir.Name(), includedFile))
+	projectNames := []string{}
+	for _, entry := range entries {
+		if entry.IsDir() {
+			projectNames = append(projectNames, entry.Name())
 		}
 	}
 
-	//#endregion Visit each project directory and make a list of files to backup
+	scans := make([]projectScan, len(projectNames))
+	isProject := make([]bool, len(projectNames))
 
-	if *dryRun {
-		fmt.Println("Simulating changes to backup directory:")
-		fmt.Println()
+	jobs := make(chan int)
+	var wg sync.WaitGroup
+	for range min(runtime.NumCPU(), len(projectNames)) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := range jobs {
+				scans[i], isProject[i] = scanProject(projectsPath, projectNames[i], remoteName, forceIncludes)
+			}
+		}()
 	}
+	for i := range projectNames {
+		jobs <- i
+	}
+	close(jobs)
+	wg.Wait()
 
-	//#region Make the necessary changes to the backup directory
-
-	for _, projectFileRelPath := range projectFiles {
-		projectFilePath := filepath.Join(*projectsPath, projectFileRelPath)
-
-		// Deleted files can appear in the git change list. Will be removed later.
-		if _, err := os.Stat(projectFilePath); os.IsNotExist(err) {
-			continue
-		}
-
-		if _, ok := backedUpFileRelPaths[projectFileRelPath]; ok {
-			delete(backedUpFileRelPaths, projectFileRelPath)
-
-			diffStdout, _ := exec.Command(
-				"git", "--no-pager", "diff", "--no-index", "--name-only",
-				projectFilePath,
-				filepath.Join(*backupPath, projectFileRelPath),
-			).Output()
-
-			// No diff output means the file hasn't changed
-			if len(diffStdout) == 0 {
-				continue
-			}
-		}
-
-		// Copy files that are changed or newly added
-		if *dryRun {
-			fmt.Println("+", projectFileRelPath)
-		} else {
-			err := copyFile(projectFilePath, filepath.Join(*backupPath, projectFileRelPath))
-			if err != nil {
-				fmt.Println(err)
-			}
+	projects := make([]projectScan, 0, len(scans))
+	for i, scan := range scans {
+		if isProject[i] {
+			projects = append(projects, scan)
 		}
 	}
 
-	// Removing files from backup folder that are no longer in the project
-	for backupFileRelPath := range backedUpFileRelPaths {
-		if *dryRun {
-			fmt.Println("-", backupFileRelPath)
-		} else {
-			err := os.Remove(filepath.Join(*backupPath, backupFileRelPath))
-			if err != nil {
-				fmt.Println(err)
-			}
+	return projects, nil
+}
+
+// scanProject returns the files to back up for one project directory,
+// and false if the directory isn't a git project.
+func scanProject(projectsPath, name, remoteName string, forceIncludes []string) (projectScan, bool) {
+	scan := projectScan{name: name}
+	projectDirPath := filepath.Join(projectsPath, name)
+
+	// Skip over non-git projects
+	if _, err := os.Stat(filepath.Join(projectDirPath, ".git")); err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return scan, false
 		}
+
+		scan.err = err
+		scan.keep = []string{"."}
+		return scan, true
 	}
 
-	//#region Cleanup empty dirs
-	if !*dryRun {
-		// Skipping the 0th item because it's the root path of the backup dir itself.
-		for i := len(backedUpDirRelPaths) - 1; i > 0; i-- {
-			dirFullPath := filepath.Join(*backupPath, backedUpDirRelPaths[i])
+	gitFiles, err := gitFilesToBackup(projectDirPath, remoteName)
+	if err != nil {
+		scan.err = err
+		scan.keep = []string{"."}
+		return scan, true
+	}
+	scan.warnings = append(scan.warnings, gitFiles.warnings...)
 
-			err := os.Remove(dirFullPath)
+	files := make(StringSet, len(gitFiles.files))
+	for _, file := range gitFiles.files {
+		files[file] = struct{}{}
+	}
+
+	for _, forceIncludedRelPath := range forceIncludes {
+		forceIncludedPath := filepath.Join(projectDirPath, forceIncludedRelPath)
+
+		err := filepath.WalkDir(forceIncludedPath, func(path string, entry fs.DirEntry, err error) error {
 			if err != nil {
 				if errors.Is(err, fs.ErrNotExist) {
-					// The dir path doesn't exist; it may have been deleted during other steps.
-					continue
+					return nil
 				}
 
-				var pathErr *os.PathError
-				if errors.As(err, &pathErr) {
-					if sysErr, ok := pathErr.Err.(syscall.Errno); ok {
-						switch sysErr {
-						case ERROR_ACCESS_DENIED:
-							err := os.Chmod(dirFullPath, 0755)
-							if err == nil {
-								err := os.Remove(dirFullPath)
-								if err != nil {
-									fmt.Println(err)
-								}
-							}
-						case ERROR_DIR_NOT_EMPTY:
-							continue
-						default:
-							fmt.Println(err)
-						}
-					}
-				} else {
-					fmt.Println(err)
+				// Keep the existing backup of what couldn't be read, and carry on with the rest.
+				if relPath, relErr := filepath.Rel(projectDirPath, path); relErr == nil {
+					scan.keep = append(scan.keep, relPath)
 				}
+				scan.warnings = append(scan.warnings, err.Error())
+
+				if entry != nil && entry.IsDir() {
+					return filepath.SkipDir
+				}
+				return nil
 			}
+
+			if entry.IsDir() {
+				return nil
+			}
+
+			relPath, err := filepath.Rel(projectDirPath, path)
+			if err != nil {
+				return err
+			}
+			files[relPath] = struct{}{}
+
+			return nil
+		})
+		if err != nil {
+			scan.warnings = append(scan.warnings, err.Error())
 		}
 	}
-	//#endregion Cleanup empty dirs
 
-	//#endregion Make the necessary changes to the backup directory
+	scan.files = sortedSetValues(files)
+
+	return scan, true
+}
+
+func isKept(relPath string, keptPaths StringSet) bool {
+	if len(keptPaths) == 0 {
+		return false
+	}
+
+	for path := relPath; ; path = filepath.Dir(path) {
+		if _, ok := keptPaths[path]; ok {
+			return true
+		}
+
+		if path == "." || path == string(filepath.Separator) {
+			return false
+		}
+	}
 }
 
 func expandHome(path string) (string, error) {
@@ -342,7 +531,7 @@ func samePath(firstPath, secondPath string) bool {
 	firstPath = filepath.Clean(firstPath)
 	secondPath = filepath.Clean(secondPath)
 
-	if runtime.GOOS == "windows" {
+	if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
 		return strings.EqualFold(firstPath, secondPath)
 	}
 
@@ -368,7 +557,7 @@ func normalizeForceInclude(path string) (string, error) {
 		return "", fmt.Errorf("force-include path cannot be empty")
 	}
 
-	if filepath.IsAbs(normalizedPath) {
+	if filepath.IsAbs(normalizedPath) || filepath.VolumeName(normalizedPath) != "" || strings.HasPrefix(normalizedPath, string(filepath.Separator)) {
 		return "", fmt.Errorf("force-include path must be relative: %s", path)
 	}
 
@@ -379,72 +568,170 @@ func normalizeForceInclude(path string) (string, error) {
 	return normalizedPath, nil
 }
 
-func gitFilesToBackup(projectDirPath, remoteName string) ([]string, error) {
+//#region Git
+
+type gitFiles struct {
+	// Repo-relative paths, in OS format and sorted.
+	files    []string
+	warnings []string
+}
+
+// branchStatus is the branch information reported by `git status --branch --porcelain=v2`.
+type branchStatus struct {
+	// The branch has no commits yet.
+	initial bool
+	// Set only if an upstream is configured and its remote-tracking ref exists.
+	hasUpstream bool
+	ahead       int
+}
+
+// gitFilesToBackup lists the files of a repository that exist only locally:
+// untracked, modified and staged files, and the files changed by unpushed commits.
+func gitFilesToBackup(projectDirPath, remoteName string) (gitFiles, error) {
+	result := gitFiles{}
 	includedFiles := make(StringSet)
 
-	gitCommands := [][]string{
-		{"ls-files", "--exclude-standard", "--others", "--full-name"},
-		{"diff", "--name-only"},
-		{"diff", "--name-only", "--cached"},
+	// A single status call covers untracked, modified and staged files, plus the upstream state.
+	statusStdout, err := runGit(projectDirPath,
+		"status", "--porcelain=v2", "--branch", "-z",
+		"--untracked-files=all", "--ignore-submodules=all", "--no-renames",
+	)
+	if err != nil {
+		return result, err
 	}
 
-	for _, args := range gitCommands {
-		stdout, err := runGit(projectDirPath, args...)
-		if err != nil {
-			return nil, err
+	branch := parseGitStatus(includedFiles, statusStdout)
+
+	switch {
+	case branch.initial:
+		// No commits, so nothing can be unpushed.
+
+	case branch.hasUpstream:
+		if branch.ahead > 0 {
+			// Files changed since the merge base of HEAD and its upstream.
+			stdout, err := runGit(projectDirPath, "diff", "--name-only", "-z", "--no-renames", "--no-ext-diff", "@{upstream}...HEAD")
+			if err != nil {
+				return result, err
+			}
+			addGitOutputFiles(includedFiles, stdout)
 		}
 
+	case remoteName == "":
+		result.warnings = append(result.warnings, "no upstream configured; committed files are not backed up")
+
+	default:
+		// No usable upstream (a new local branch, a detached HEAD, or a deleted remote branch):
+		// back up the files changed by the commits that aren't on the remote at all.
+		refsStdout, err := runGit(projectDirPath, "for-each-ref", "--count=1", "--format=%(refname)", "refs/remotes/"+remoteName)
+		if err != nil {
+			return result, err
+		}
+
+		if len(bytes.TrimSpace(refsStdout)) == 0 {
+			result.warnings = append(result.warnings, fmt.Sprintf("no upstream configured and remote %q has no branches; committed files are not backed up", remoteName))
+			break
+		}
+
+		stdout, err := runGit(projectDirPath, "log", "--format=", "--name-only", "-z", "--no-renames", "HEAD", "--not", "--remotes="+remoteName)
+		if err != nil {
+			return result, err
+		}
 		addGitOutputFiles(includedFiles, stdout)
 	}
 
-	upstreamRef, err := findUpstreamRef(projectDirPath, remoteName)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "Warning: %s\n", err)
-	} else if upstreamRef != "" {
-		mergeBaseStdout, err := runGit(projectDirPath, "merge-base", "HEAD", upstreamRef)
-		if err != nil {
-			return nil, err
-		}
+	result.files = sortedSetValues(includedFiles)
 
-		mergeBase := strings.TrimSpace(string(mergeBaseStdout))
-		unpushedFilesStdout, err := runGit(projectDirPath, "diff", "--name-only", mergeBase, "HEAD")
-		if err != nil {
-			return nil, err
-		}
-
-		addGitOutputFiles(includedFiles, unpushedFilesStdout)
-	}
-
-	return sortedSetValues(includedFiles), nil
+	return result, nil
 }
 
-func findUpstreamRef(projectDirPath, remoteName string) (string, error) {
-	upstreamStdout, err := runGit(projectDirPath, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}")
-	if err == nil {
-		return strings.TrimSpace(string(upstreamStdout)), nil
+// parseGitStatus adds the existing changed files from `git status --porcelain=v2 --branch -z`
+// output to files, and returns the branch information.
+// See https://git-scm.com/docs/git-status#_porcelain_format_version_2
+func parseGitStatus(files StringSet, stdout []byte) branchStatus {
+	branch := branchStatus{}
+	hasUpstreamName := false
+	hasAheadBehind := false
+
+	add := func(path string) {
+		// Untracked nested repositories are reported as directories.
+		if path == "" || strings.HasSuffix(path, "/") {
+			return
+		}
+		files[filepath.FromSlash(path)] = struct{}{}
 	}
 
-	branchNameStdout, err := runGit(projectDirPath, "branch", "--show-current")
-	if err != nil {
-		return "", err
+	// The <sub> field is "N..." for regular entries and "S<c><m><u>" for submodules.
+	isNotSubmodule := func(sub string) bool {
+		return strings.HasPrefix(sub, "N")
 	}
 
-	branchName := strings.TrimSpace(string(branchNameStdout))
-	if branchName == "" || remoteName == "" {
-		return "", nil
+	// Whether an entry with the given XY status still exists in the working tree.
+	existsInWorktree := func(xy string) bool {
+		return len(xy) == 2 && xy[1] != 'D' && !(xy[0] == 'D' && xy[1] == '.')
 	}
 
-	remoteRef := remoteName + "/" + branchName
-	_, err = runGit(projectDirPath, "rev-parse", "--verify", "--quiet", remoteRef)
-	if err != nil {
-		return "", fmt.Errorf("no upstream configured and remote ref %q was not found", remoteRef)
+	entries := strings.Split(string(stdout), "\x00")
+	for i := 0; i < len(entries); i++ {
+		entry := entries[i]
+		if len(entry) < 2 {
+			continue
+		}
+
+		switch entry[0] {
+		case '#':
+			header := strings.TrimPrefix(entry, "# ")
+			switch {
+			case header == "branch.oid (initial)":
+				branch.initial = true
+			case strings.HasPrefix(header, "branch.upstream "):
+				hasUpstreamName = true
+			case strings.HasPrefix(header, "branch.ab "):
+				// "branch.ab +<ahead> -<behind>", present only if the upstream ref exists.
+				fields := strings.Fields(strings.TrimPrefix(header, "branch.ab "))
+				if len(fields) == 2 {
+					ahead, err := strconv.Atoi(strings.TrimPrefix(fields[0], "+"))
+					if err == nil {
+						hasAheadBehind = true
+						branch.ahead = ahead
+					}
+				}
+			}
+
+		case '1':
+			// 1 <XY> <sub> <mH> <mI> <mW> <hH> <hI> <path>
+			fields := strings.SplitN(entry, " ", 9)
+			if len(fields) == 9 && isNotSubmodule(fields[2]) && existsInWorktree(fields[1]) {
+				add(fields[8])
+			}
+
+		case '2':
+			// 2 <XY> <sub> <mH> <mI> <mW> <hH> <hI> <X><score> <path> NUL <origPath>
+			fields := strings.SplitN(entry, " ", 10)
+			if len(fields) == 10 && isNotSubmodule(fields[2]) && existsInWorktree(fields[1]) {
+				add(fields[9])
+			}
+			i++ // Skip the original path
+
+		case 'u':
+			// u <XY> <sub> <m1> <m2> <m3> <mW> <h1> <h2> <h3> <path>
+			fields := strings.SplitN(entry, " ", 11)
+			if len(fields) == 11 && isNotSubmodule(fields[2]) {
+				add(fields[10])
+			}
+
+		case '?':
+			add(entry[2:])
+		}
 	}
 
-	return remoteRef, nil
+	branch.hasUpstream = hasUpstreamName && hasAheadBehind
+
+	return branch
 }
 
 func runGit(dir string, args ...string) ([]byte, error) {
-	commandArgs := append([]string{"--no-pager"}, args...)
+	// Avoid taking optional locks (e.g. index refresh) that could conflict with the user's git commands.
+	commandArgs := append([]string{"--no-pager", "--no-optional-locks"}, args...)
 	cmd := exec.Command("git", commandArgs...)
 	cmd.Dir = dir
 
@@ -459,16 +746,19 @@ func runGit(dir string, args ...string) ([]byte, error) {
 	return stdout, nil
 }
 
+// addGitOutputFiles adds the paths from NUL-separated (-z) git output to files.
 func addGitOutputFiles(files StringSet, stdout []byte) {
-	for _, line := range strings.Split(string(stdout), "\n") {
-		path := filepath.FromSlash(strings.TrimSpace(line))
+	for _, path := range strings.Split(string(stdout), "\x00") {
+		path = strings.Trim(path, "\n")
 		if path == "" {
 			continue
 		}
 
-		files[path] = struct{}{}
+		files[filepath.FromSlash(path)] = struct{}{}
 	}
 }
+
+//#endregion Git
 
 func sortedSetValues(values StringSet) []string {
 	sortedValues := make([]string, 0, len(values))
@@ -481,51 +771,165 @@ func sortedSetValues(values StringSet) []string {
 	return sortedValues
 }
 
-func copyFile(srcPath, dstPath string) error {
-	// Create the destination directory if it doesn't exist
-	dstDir := filepath.Dir(dstPath)
-	_, err := os.Stat(dstDir)
-	if err != nil && os.IsNotExist(err) {
-		err := os.MkdirAll(dstDir, 0755)
-		if err != nil {
-			return err
-		}
+//#region File operations
+
+// isUpToDate reports whether the backup file has the same content as the source file.
+// Files with the same size and modification time are assumed to be identical, like rsync does.
+// Otherwise, the contents are compared and, if refreshTime is set, a matching backup gets the
+// source's modification time so that the next run can skip reading it.
+func isUpToDate(srcPath string, srcInfo fs.FileInfo, dstPath string, dstInfo fs.FileInfo, refreshTime bool) bool {
+	if !dstInfo.Mode().IsRegular() || srcInfo.Size() != dstInfo.Size() {
+		return false
 	}
 
-	// Open the source file for reading
+	if srcInfo.ModTime().Equal(dstInfo.ModTime()) {
+		return true
+	}
+
+	equal, err := sameContent(srcPath, dstPath)
+	if err != nil || !equal {
+		return false
+	}
+
+	if refreshTime {
+		_ = os.Chtimes(dstPath, srcInfo.ModTime(), srcInfo.ModTime())
+	}
+
+	return true
+}
+
+func sameContent(firstPath, secondPath string) (bool, error) {
+	firstFile, err := os.Open(firstPath)
+	if err != nil {
+		return false, err
+	}
+	defer firstFile.Close()
+
+	secondFile, err := os.Open(secondPath)
+	if err != nil {
+		return false, err
+	}
+	defer secondFile.Close()
+
+	const bufferSize = 64 * 1024
+	firstBuffer := make([]byte, bufferSize)
+	secondBuffer := make([]byte, bufferSize)
+
+	for {
+		firstN, firstErr := io.ReadFull(firstFile, firstBuffer)
+		secondN, secondErr := io.ReadFull(secondFile, secondBuffer)
+
+		if !bytes.Equal(firstBuffer[:firstN], secondBuffer[:secondN]) {
+			return false, nil
+		}
+
+		firstEOF := errors.Is(firstErr, io.EOF) || errors.Is(firstErr, io.ErrUnexpectedEOF)
+		secondEOF := errors.Is(secondErr, io.EOF) || errors.Is(secondErr, io.ErrUnexpectedEOF)
+
+		if firstEOF || secondEOF {
+			return firstEOF && secondEOF, nil
+		}
+
+		if firstErr != nil {
+			return false, firstErr
+		}
+		if secondErr != nil {
+			return false, secondErr
+		}
+	}
+}
+
+// copyFile copies srcPath to dstPath through a temporary file, so that an interrupted copy
+// never leaves a truncated backup behind. The permissions (made writable for the owner, so that
+// the backup can be updated or removed later) and the modification time are preserved.
+func copyFile(srcPath, dstPath string) (err error) {
 	sourceFile, err := os.Open(srcPath)
 	if err != nil {
 		return err
 	}
 	defer sourceFile.Close()
 
-	// Create the destination file if it doesn't exist
-	destinationFile, err := os.Create(dstPath)
-	if err != nil {
-		return err
-	}
-	defer destinationFile.Close()
-
-	// Copy the contents of the source file to the destination file
-	_, err = io.Copy(destinationFile, sourceFile)
+	// Stat the opened file: a change during the copy gives it a newer mtime, so it's copied again next time.
+	srcInfo, err := sourceFile.Stat()
 	if err != nil {
 		return err
 	}
 
-	// Preserve the file permissions of the source file
-	srcInfo, err := os.Stat(srcPath)
-	if err != nil {
-		return err
-	}
-	if err := os.Chmod(dstPath, srcInfo.Mode()); err != nil {
+	dstDir := filepath.Dir(dstPath)
+	if err := os.MkdirAll(dstDir, 0755); err != nil {
 		return err
 	}
 
-	return nil
+	tempFile, err := os.CreateTemp(dstDir, "."+filepath.Base(dstPath)+".*.tmp")
+	if err != nil {
+		return err
+	}
+	tempPath := tempFile.Name()
+
+	defer func() {
+		if err != nil {
+			tempFile.Close()
+			os.Remove(tempPath)
+		}
+	}()
+
+	if _, err = io.Copy(tempFile, sourceFile); err != nil {
+		return err
+	}
+
+	if err = tempFile.Close(); err != nil {
+		return err
+	}
+
+	if err = os.Chmod(tempPath, srcInfo.Mode().Perm()|0200); err != nil {
+		return err
+	}
+
+	if err = os.Chtimes(tempPath, srcInfo.ModTime(), srcInfo.ModTime()); err != nil {
+		return err
+	}
+
+	if err = os.Rename(tempPath, dstPath); err != nil {
+		// Windows can't replace a read-only file.
+		if chmodErr := os.Chmod(dstPath, 0666); chmodErr == nil {
+			err = os.Rename(tempPath, dstPath)
+		}
+	}
+
+	return err
 }
 
-func panicIf(err error) {
-	if err != nil {
-		panic(err)
+// removeFile removes a file, clearing its read-only flag if necessary (needed on Windows).
+func removeFile(path string) error {
+	err := os.Remove(path)
+	if err == nil || errors.Is(err, fs.ErrNotExist) {
+		return nil
 	}
+
+	if chmodErr := os.Chmod(path, 0666); chmodErr != nil {
+		return err
+	}
+
+	return os.Remove(path)
 }
+
+// removeEmptyDir removes a directory if it's empty, and ignores it otherwise.
+func removeEmptyDir(path string) error {
+	err := os.Remove(path)
+	if err == nil || errors.Is(err, fs.ErrNotExist) || isDirNotEmpty(err) {
+		return nil
+	}
+
+	if isAccessDenied(err) {
+		if chmodErr := os.Chmod(path, 0755); chmodErr == nil {
+			err = os.Remove(path)
+			if err == nil || isDirNotEmpty(err) {
+				return nil
+			}
+		}
+	}
+
+	return err
+}
+
+//#endregion File operations

@@ -39,7 +39,7 @@ such as `.env` containing private keys that should be backed up locally with a t
 
 ## Prerequisites
 
-- Git is installed and added to the `PATH` so that it's accessible from anywhere
+- Git 2.18 or newer is installed and added to the `PATH` so that it's accessible from anywhere
 - Have some sort of a backup solution in place
 - Optionally, subscribe to update notifications by selecting `Watch > Custom > Releases` on GitHub
 
