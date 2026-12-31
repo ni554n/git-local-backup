@@ -21,7 +21,7 @@ import (
 	"time"
 )
 
-const VERSION = "1.1"
+const VERSION = "1.2"
 
 // Stops a stuck git command (e.g. on an unresponsive network drive) from blocking all future runs.
 const gitTimeout = 10 * time.Minute
