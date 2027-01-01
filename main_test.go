@@ -19,7 +19,7 @@ func TestGitFilesToBackupIncludesLocalChangesOnly(t *testing.T) {
 	projectDir := filepath.Join(rootDir, "project")
 	otherDir := filepath.Join(rootDir, "other")
 
-	git(t, rootDir, "init", "--bare", remoteDir)
+	git(t, rootDir, "init", "--bare", "-b", "main", remoteDir)
 	git(t, rootDir, "init", "-b", "main", projectDir)
 	configureGitUser(t, projectDir)
 
@@ -93,7 +93,7 @@ func TestGitFilesToBackupIncludesUnpushedCommitsOfBranchWithoutUpstream(t *testi
 	remoteDir := filepath.Join(rootDir, "remote.git")
 	projectDir := filepath.Join(rootDir, "project")
 
-	git(t, rootDir, "init", "--bare", remoteDir)
+	git(t, rootDir, "init", "--bare", "-b", "main", remoteDir)
 	git(t, rootDir, "init", "-b", "main", projectDir)
 	configureGitUser(t, projectDir)
 

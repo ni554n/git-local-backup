@@ -33,5 +33,9 @@ func lockFile(path string) (unlock func() error, err error) {
 		return nil, err
 	}
 
-	return file.Close, nil
+	return func() error {
+		// Closing isn't enough: a child process that is just being started can still have a copy of the
+		// file descriptor, which would keep the lock for a moment.
+		return errors.Join(syscall.Flock(int(file.Fd()), syscall.LOCK_UN), file.Close())
+	}, nil
 }

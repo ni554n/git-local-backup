@@ -339,7 +339,7 @@ func newPushedProject(t *testing.T) string {
 	rootDir := t.TempDir()
 	remoteDir := filepath.Join(rootDir, "remote.git")
 	projectDir := filepath.Join(rootDir, "projects", "app")
-	git(t, "", "init", "--bare", remoteDir)
+	git(t, "", "init", "--bare", "-b", "main", remoteDir)
 	git(t, "", "init", "-b", "main", projectDir)
 	configureGitUser(t, projectDir)
 	writeFile(t, projectDir, "base.txt", "base\n")
